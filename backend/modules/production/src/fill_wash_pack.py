@@ -292,6 +292,9 @@ NOISE_KEYWORDS = (
     "SPRAY", "WHISKER", "SANDING", "GRINDING", "DESTROY", "SCRAPING",
 )
 
+REAL_STYLE_START = re.compile(r"^[A-Z]{1,4}\d{4}[A-Z0-9]")
+
+
 def is_noise_style(style_str):
     if not style_str:
         return True
@@ -304,6 +307,10 @@ def is_noise_style(style_str):
     if u in ("DATE", "SL", "PO", "QUANTITY", "REMARKS"):
         return True
     if ("+" in s or " " in s) and any(k in u for k in NOISE_KEYWORDS):
+        # A real style code with a description after it (e.g. "S2754MTS059 DENIM WASH SHIRT")
+        # is a style, not a wash note.
+        if REAL_STYLE_START.match(u):
+            return False
         return True
     return False
 
@@ -397,6 +404,118 @@ def load_excel_workbook(filepath, data_only=True):
             raise e
 
 
+def normalize_item_number(value):
+    if value is None:
+        return None
+    item = str(value).strip().upper()
+    return item if re.fullmatch(r"[A-Z]{2}\d{2}", item) else None
+
+
+def normalize_style_name(value):
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+def styles_are_compatible(sheet_name, dpr_style):
+    def base_code(style_name, suffixes):
+        value = str(style_name or "").strip().upper()
+        for suffix in suffixes:
+            if value.endswith(suffix):
+                value = value[:-len(suffix)]
+                break
+        return normalize_style_name(value)
+
+    sheet_base = base_code(sheet_name, ("-JACKET", "-PANT", "_JACKET", "_PANT"))
+    report_base = base_code(dpr_style, ("-SET", "_SET"))
+    return bool(sheet_base and report_base and (
+        sheet_base == report_base
+        or sheet_base.startswith(report_base)
+        or report_base.startswith(sheet_base)
+    ))
+
+
+DESC_AFTER_LETTER = re.compile(r"^[A-Z](DENIM|TRACK|LOOSE|REGULAR|JORT|MENS|WOMENS|PANT|SHIRT|JACKET|TEE|SHORT)")
+
+
+def and_sheet_parts(sheet_name):
+    """'S2525W123 & S2525W123B' -> ['S2525W123', 'S2525W123B'] (normalized); [] for normal sheets."""
+    if "&" not in str(sheet_name):
+        return []
+    return [normalize_style_name(p) for p in str(sheet_name).split("&") if normalize_style_name(p)]
+
+
+def and_sheet_matches(sheet_name, dpr_style):
+    """True when the DPR style equals one part of an 'A & B' sheet (description allowed after it).
+    The longest part that fits wins, so 'S2525W123B' is not swallowed by part 'S2525W123'."""
+    parts = and_sheet_parts(sheet_name)
+    if not parts:
+        return False
+    d = normalize_style_name(re.sub(r"[-_]SET$", "", str(dpr_style or "").strip().upper()))
+    fits = [p for p in parts if d.startswith(p) and not DESC_AFTER_LETTER.match(d[len(p):])]
+    if not fits:
+        return False
+    best = max(fits, key=len)
+    # another part that is longer and also a prefix of d would have been chosen above
+    return True
+
+
+def pick_style_sheet(sheet_names, dpr_style):
+    """Style-name backup. Returns (sheet_or_None, ambiguous_bool).
+    One candidate -> same behaviour as before. Several -> exact match, else longest prefix
+    (with a guard so 'S2754MTS062' never takes 'S2754MTS062ADENIMJORTS'); still unclear -> ambiguous."""
+    candidates = []
+    for name in sheet_names:
+        if "&" in name:
+            if and_sheet_matches(name, dpr_style):
+                candidates.append(name)
+        elif styles_are_compatible(name, dpr_style):
+            candidates.append(name)
+
+    d = normalize_style_name(re.sub(r"[-_]SET$", "", str(dpr_style or "").strip().upper()))
+
+    if len(candidates) == 1:
+        only = candidates[0]
+        if "&" not in only:
+            n = normalize_style_name(re.sub(r"[-_](JACKET|PANT)$", "", only.strip().upper()))
+            # DPR style is "<sheet><letter><description>": the real style is sheet+letter,
+            # which has no sheet here -> do not write into the shorter sheet.
+            if n and d.startswith(n) and DESC_AFTER_LETTER.match(d[len(n):]):
+                return None, True
+        return only, False
+    if not candidates:
+        return None, False
+
+    def sheet_norm(name):
+        return normalize_style_name(re.sub(r"[-_](JACKET|PANT)$", "", name.strip().upper()))
+
+    exact = [c for c in candidates if sheet_norm(c) == d]
+    if len(exact) == 1:
+        return exact[0], False
+
+    scored = []
+    for c in candidates:
+        if "&" in c:
+            parts = [p for p in and_sheet_parts(c) if d.startswith(p)]
+            n = max(parts, key=len) if parts else ""
+        else:
+            n = sheet_norm(c)
+            if not d.startswith(n):
+                continue
+        if not n or DESC_AFTER_LETTER.match(d[len(n):]):
+            continue
+        scored.append((len(n), c))
+    if not scored:
+        return None, True
+    scored.sort(reverse=True)
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        return None, True
+    return scored[0][1], False
+
+
+def finish_block(block, date, blocks_by_date):
+    if block and block["rows"]:
+        blocks_by_date[date].append(block)
+
+
 def main():
     if len(sys.argv) < 3:
         fail("Usage: fill_wash_pack.py <generated_workbook.xlsx> <wash_pack_report.xlsx> <output.xlsx>")
@@ -428,46 +547,23 @@ def main():
     report_file_date = parse_date_from_string(report_path, ref_year)
 
     sheet_names = wb.sheetnames
+    sheets_by_item = defaultdict(list)
+    item_by_sheet = {}
+    paired_set_sheets = []
+    for sheet_name in sheet_names:
+        item = normalize_item_number(wb[sheet_name].cell(row=4, column=2).value)
+        item_by_sheet[sheet_name] = item
+        if item:
+            sheets_by_item[item].append(sheet_name)
+        if sheet_name.endswith("-Jacket"):
+            base = sheet_name[:-len("-Jacket")]
+            pant_sheet = f"{base}-Pant"
+            if pant_sheet in sheet_names:
+                paired_set_sheets.append((base, sheet_name, pant_sheet))
 
-    combined_bases = set()
-    for name in sheet_names:
-        if name.endswith("-Jacket"):
-            base = name[:-len("-Jacket")]
-            if f"{base}-Pant" in sheet_names:
-                combined_bases.add(base)
-
-    def resolve_targets(raw_style):
-        if raw_style in sheet_names:
-            return [("direct", raw_style)]
-
-        for sn in sheet_names:
-            if "&" in sn:
-                parts = [p.strip() for p in sn.split("&")]
-                if raw_style in parts:
-                    return [("direct", sn)]
-
-        if raw_style in combined_bases or raw_style.replace("-SET", "").replace("_SET", "") in combined_bases:
-            base = raw_style.replace("-SET", "").replace("_SET", "")
-            return [("combined", base)]
-
-        for sn in sheet_names:
-            if raw_style == sn or raw_style.startswith(sn + "-") or sn.startswith(raw_style + "-") or raw_style.startswith(sn + " "):
-                return [("direct", sn)]
-
-        return []
-
-    wash_actuals = defaultdict(float)  # key: (date_obj, style_key) -> sum
-    pack_actuals = defaultdict(float)  # key: (date_obj, style_key) -> sum
-    date_matched_has_rows = defaultdict(lambda: defaultdict(bool))  # date_obj -> style_key -> bool
-    unmatched_styles_by_date = defaultdict(set)
-    matched_styles_by_date = defaultdict(set)
+    blocks_by_date = defaultdict(list)
+    skipped_rows_by_date = defaultdict(int)
     processed_sheets_info = []
-
-    # Every date that was actually present/readable in the uploaded Wash &
-    # Pack report (i.e. we found a usable sheet + style/wash/pack columns
-    # for it). This is what tells us the upload "covers" that date -- so a
-    # style with no rows for it should get a real 0, not a blank. Dates
-    # that never appear here simply were not uploaded, and must stay blank.
     report_dates = set()
 
     for ws_perf in wb_perf.worksheets:
@@ -475,81 +571,98 @@ def main():
         if not sheet_date:
             continue
 
-        style_col, wash_col, pack_col, po_col, data_start_row = find_report_columns(ws_perf)
-
-        if style_col is None or (wash_col is None and pack_col is None):
-            continue
+        _, _, _, po_col, data_start_row = find_report_columns(ws_perf)
+        po_col = po_col if po_col is not None else 0
+        style_col, item_col, wash_col, pack_col = 1, 2, 20, 29
 
         report_dates.add(sheet_date)
-
         styles_detected = set()
         wash_values_count = 0
         pack_values_count = 0
-        skipped_totals_count = 0
-        skipped_invalid_count = 0
-
         perf_rows = list(ws_perf.iter_rows(values_only=True))
         current_style = None
+        current_item = None
+        active_block = None
+
+        def finish_active_block():
+            nonlocal active_block
+            finish_block(active_block, sheet_date, blocks_by_date)
+            active_block = None
 
         for r_idx in range(data_start_row - 1, len(perf_rows)):
             r = perf_rows[r_idx]
-            if not r:
-                skipped_invalid_count += 1
+            if not r or not any(value is not None and str(value).strip() for value in r):
                 continue
 
-            raw_cell = r[style_col] if len(r) > style_col else None
-            style_candidate = str(raw_cell).strip() if (raw_cell is not None and str(raw_cell).strip()) else None
-
-            if is_summary_row(r, style_candidate):
-                skipped_totals_count += 1
+            po_value = r[po_col] if len(r) > po_col else None
+            po_text = str(po_value).strip().upper() if po_value is not None else ""
+            if po_text == "ADIDAS":
+                skipped_rows_by_date[sheet_date] += 1
                 continue
 
-            if style_candidate is not None:
+            raw_style = r[style_col] if len(r) > style_col else None
+            style_candidate = str(raw_style).strip() if raw_style is not None and str(raw_style).strip() else None
+            item_candidate = normalize_item_number(r[item_col] if len(r) > item_col else None)
+            has_summary_label = is_summary_row(r, style_candidate)
+
+            next_style = current_style
+            if style_candidate is not None and not has_summary_label:
                 if not is_noise_style(style_candidate):
-                    current_style = style_candidate
+                    next_style = style_candidate
 
-            if current_style is None:
-                skipped_invalid_count += 1
+            next_item = (item_candidate or current_item) if not has_summary_label else current_item
+            if active_block and (next_style != current_style or next_item != current_item):
+                finish_active_block()
+            current_style = next_style
+            current_item = next_item
+
+            wash_raw = r[wash_col] if len(r) > wash_col else None
+            pack_raw = r[pack_col] if len(r) > pack_col else None
+            has_subtotal_values = (
+                wash_raw is not None and str(wash_raw).strip() != ""
+            ) or (
+                pack_raw is not None and str(pack_raw).strip() != ""
+            )
+            if not po_text:
+                if active_block and (has_subtotal_values or has_summary_label):
+                    active_block["hasSubtotal"] = True
+                    active_block["dprWashSubtotal"] = parse_number(wash_raw)
+                    active_block["dprPackSubtotal"] = parse_number(pack_raw)
+                    finish_active_block()
+                skipped_rows_by_date[sheet_date] += 1
                 continue
 
-            if po_col is not None:
-                po_val = r[po_col] if len(r) > po_col else None
-                if po_val is None or str(po_val).strip() == "":
-                    skipped_totals_count += 1
-                    continue
-
-            w_val = parse_number(r[wash_col]) if (wash_col is not None and len(r) > wash_col) else 0.0
-            p_val = parse_number(r[pack_col]) if (pack_col is not None and len(r) > pack_col) else 0.0
-
-            if w_val == 0.0 and p_val == 0.0:
+            if has_summary_label or current_style is None:
+                skipped_rows_by_date[sheet_date] += 1
                 continue
 
-            styles_detected.add(current_style)
+            w_val = parse_number(wash_raw)
+            p_val = parse_number(pack_raw)
+            if active_block is None:
+                active_block = {
+                    "date": str(sheet_date),
+                    "style": current_style,
+                    "item": current_item,
+                    "wash": 0.0,
+                    "pack": 0.0,
+                    "rows": 0,
+                    "hasSubtotal": False,
+                    "dprWashSubtotal": None,
+                    "dprPackSubtotal": None,
+                }
+
+            active_block["wash"] += w_val
+            active_block["pack"] += p_val
+            active_block["rows"] += 1
+            if current_item:
+                styles_detected.add(current_item)
+
             if w_val > 0:
                 wash_values_count += 1
             if p_val > 0:
                 pack_values_count += 1
 
-            targets = resolve_targets(current_style)
-            if not targets:
-                unmatched_styles_by_date[str(sheet_date)].add(current_style)
-                continue
-
-            for kind, key in targets:
-                matched_styles_by_date[str(sheet_date)].add(key)
-                if kind == "direct":
-                    wash_actuals[(sheet_date, key)] += w_val
-                    pack_actuals[(sheet_date, key)] += p_val
-                    date_matched_has_rows[sheet_date][key] = True
-                else:
-                    jacket_sheet = f"{key}-Jacket"
-                    pant_sheet = f"{key}-Pant"
-                    wash_actuals[(sheet_date, jacket_sheet)] += round(w_val / 2)
-                    wash_actuals[(sheet_date, pant_sheet)] += w_val - round(w_val / 2)
-                    pack_actuals[(sheet_date, jacket_sheet)] += round(p_val / 2)
-                    pack_actuals[(sheet_date, pant_sheet)] += p_val - round(p_val / 2)
-                    date_matched_has_rows[sheet_date][jacket_sheet] = True
-                    date_matched_has_rows[sheet_date][pant_sheet] = True
+        finish_active_block()
 
         def col_letter(idx):
             return openpyxl.utils.get_column_letter(idx + 1) if idx is not None else "N/A"
@@ -563,7 +676,7 @@ def main():
             "stylesDetected": len(styles_detected),
             "washValuesFound": wash_values_count,
             "packValuesFound": pack_values_count,
-            "skippedTotals": skipped_totals_count
+            "skippedRows": skipped_rows_by_date[sheet_date]
         }
         processed_sheets_info.append(info)
 
@@ -575,10 +688,202 @@ def main():
         print(f"  Styles detected: {len(styles_detected)}", file=sys.stderr)
         print(f"  Wash values found: {wash_values_count}", file=sys.stderr)
         print(f"  Pack values found: {pack_values_count}", file=sys.stderr)
-        print(f"  Skipped TOTAL rows: {skipped_totals_count}", file=sys.stderr)
+        print(f"  Skipped rows: {skipped_rows_by_date[sheet_date]}", file=sys.stderr)
 
     if not processed_sheets_info:
         fail("No valid DPR sheets found in Wash & Pack report.")
+
+    wash_actuals = defaultdict(float)
+    pack_actuals = defaultdict(float)
+    matched_sheets_by_date = defaultdict(set)
+    seen_items_by_date = defaultdict(set)
+    captured = []
+    ignored = []
+    subtotal_checks = []
+    unmatched_styles_by_date = defaultdict(set)
+
+    def display_number(value):
+        return int(value) if float(value).is_integer() else value
+
+    def set_pair_matches(pair_base, dpr_style):
+        return (
+            styles_are_compatible(pair_base, dpr_style)
+            or styles_are_compatible(pair_base + "-SET", dpr_style)
+            or styles_are_compatible(pair_base.replace("_SET", "").replace("-SET", ""), dpr_style)
+        )
+
+    def add_subtotal_check(block, sheet_name):
+        if not block["hasSubtotal"]:
+            return
+        wash_difference = block["dprWashSubtotal"] - block["wash"]
+        pack_difference = block["dprPackSubtotal"] - block["pack"]
+        subtotal_checks.append({
+            "date": block["date"],
+            "dprStyle": block["style"],
+            "item": block["item"],
+            "sheet": sheet_name,
+            "wash": {
+                "ourSum": display_number(block["wash"]),
+                "dprSubtotal": display_number(block["dprWashSubtotal"]),
+                "difference": display_number(wash_difference),
+                "passed": wash_difference == 0,
+            },
+            "pack": {
+                "ourSum": display_number(block["pack"]),
+                "dprSubtotal": display_number(block["dprPackSubtotal"]),
+                "difference": display_number(pack_difference),
+                "passed": pack_difference == 0,
+            },
+        })
+
+    for sheet_date, date_blocks in blocks_by_date.items():
+        for block in date_blocks:
+            item = block["item"]
+            if item:
+                seen_items_by_date[sheet_date].add(item)
+
+            target_sheets = []
+            matched_by = None
+            split_set = False
+            matching_sheets = sheets_by_item.get(item, []) if item else []
+
+            if len(matching_sheets) > 1:
+                ignored.append({
+                    "date": block["date"], "dprStyle": block["style"], "item": item,
+                    "washQty": display_number(block["wash"]), "packQty": display_number(block["pack"]),
+                    "reason": "Two sheets share this item, not written",
+                })
+                unmatched_styles_by_date[block["date"]].add(block["style"])
+                continue
+
+            if len(matching_sheets) == 1:
+                candidate_sheet = matching_sheets[0]
+                if block["style"] and not styles_are_compatible(candidate_sheet, block["style"]):
+                    ignored.append({
+                        "date": block["date"], "dprStyle": block["style"], "item": item,
+                        "sheet": candidate_sheet,
+                        "washQty": display_number(block["wash"]), "packQty": display_number(block["pack"]),
+                        "reason": "Item matched but style name differs, not written",
+                    })
+                    unmatched_styles_by_date[block["date"]].add(block["style"])
+                    continue
+                target_sheets = [candidate_sheet]
+                matched_by = "by item number"
+            else:
+                picked_sheet, style_ambiguous = pick_style_sheet(sheet_names, block["style"])
+                if picked_sheet:
+                    target_sheets = [picked_sheet]
+                    matched_by = "by style name, backup"
+                elif style_ambiguous:
+                    ignored.append({
+                        "date": block["date"], "dprStyle": block["style"], "item": item,
+                        "washQty": display_number(block["wash"]), "packQty": display_number(block["pack"]),
+                        "reason": "Ambiguous style match, not written",
+                    })
+                    unmatched_styles_by_date[block["date"]].add(block["style"])
+                    continue
+
+            if not target_sheets and not item:
+                matching_pairs = [
+                    pair for pair in paired_set_sheets
+                    if set_pair_matches(pair[0], block["style"])
+                ]
+                if len(matching_pairs) == 1:
+                    pair_base, jacket_sheet, pant_sheet = matching_pairs[0]
+                    same_style_blocks = [
+                        other for other in date_blocks
+                        if not other["item"] and set_pair_matches(pair_base, other["style"])
+                    ]
+                    if len(same_style_blocks) == 1:
+                        target_sheets = [jacket_sheet, pant_sheet]
+                        matched_by = "by style name, backup"
+                        split_set = True
+
+            if not target_sheets:
+                ignored.append({
+                    "date": block["date"], "dprStyle": block["style"], "item": item,
+                    "washQty": display_number(block["wash"]), "packQty": display_number(block["pack"]),
+                    "reason": "No sheet in your workbook for this item" if item
+                    else "No matching sheet in your workbook",
+                })
+                unmatched_styles_by_date[block["date"]].add(block["style"])
+                continue
+
+            if split_set:
+                jacket_wash = round(block["wash"] / 2)
+                jacket_pack = round(block["pack"] / 2)
+                target_values = [
+                    (target_sheets[0], jacket_wash, jacket_pack),
+                    (target_sheets[1], block["wash"] - jacket_wash, block["pack"] - jacket_pack),
+                ]
+            else:
+                target_values = [(target_sheets[0], block["wash"], block["pack"])]
+
+            if block["wash"] == 0 and block["pack"] == 0:
+                for target_sheet, _, _ in target_values:
+                    matched_sheets_by_date[sheet_date].add(target_sheet)
+                    wash_actuals[(sheet_date, target_sheet)] += 0
+                    pack_actuals[(sheet_date, target_sheet)] += 0
+                ignored.append({
+                    "date": block["date"], "dprStyle": block["style"], "item": item,
+                    "sheet": ", ".join(target_sheets), "washQty": 0, "packQty": 0,
+                    "reason": "Wash and pack both 0 on this date",
+                })
+                continue
+
+            for target_sheet, target_wash, target_pack in target_values:
+                matched_sheets_by_date[sheet_date].add(target_sheet)
+                wash_actuals[(sheet_date, target_sheet)] += target_wash
+                pack_actuals[(sheet_date, target_sheet)] += target_pack
+                captured.append({
+                    "date": block["date"],
+                    "dprStyle": block["style"],
+                    "item": item,
+                    "sheet": target_sheet,
+                    "washQty": display_number(target_wash),
+                    "packQty": display_number(target_pack),
+                    "matchedBy": matched_by,
+                })
+            add_subtotal_check(block, ", ".join(target_sheets))
+
+    sheets_not_in_dpr = []
+    for sheet_date in report_dates:
+        for sheet_name in sheet_names:
+            item = item_by_sheet[sheet_name]
+            if sheet_name in matched_sheets_by_date[sheet_date]:
+                continue
+            if item and item in seen_items_by_date[sheet_date]:
+                continue
+            sheets_not_in_dpr.append({
+                "date": str(sheet_date),
+                "sheet": sheet_name,
+                "item": item,
+            })
+
+    captured_by_date = defaultdict(list)
+    ignored_by_date = defaultdict(list)
+    not_in_dpr_by_date = defaultdict(list)
+    subtotal_by_date = defaultdict(list)
+    for item in captured:
+        captured_by_date[item["date"]].append(item)
+    for item in ignored:
+        ignored_by_date[item["date"]].append(item)
+    for item in sheets_not_in_dpr:
+        not_in_dpr_by_date[item["date"]].append(item)
+    for item in subtotal_checks:
+        subtotal_by_date[item["date"]].append(item)
+
+    dates_summary = []
+    for report_date in sorted(report_dates):
+        date_key = str(report_date)
+        dates_summary.append({
+            "date": date_key,
+            "captured": captured_by_date[date_key],
+            "ignored": ignored_by_date[date_key],
+            "notInDpr": not_in_dpr_by_date[date_key],
+            "skippedRows": skipped_rows_by_date[report_date],
+            "subtotalChecks": subtotal_by_date[date_key],
+        })
 
     sheets_updated = 0
     cells_filled = 0
@@ -602,24 +907,12 @@ def main():
             d = parsed_d if parsed_d is not None else (date_val.date() if hasattr(date_val, "date") else date_val)
 
             key = (d, sheet_name)
-            has_data = (key in wash_actuals) or (key in pack_actuals) or date_matched_has_rows[d][sheet_name]
-
-            if has_data:
+            if d in report_dates and sheet_name in matched_sheets_by_date[d]:
                 w_tot = wash_actuals[key]
                 p_tot = pack_actuals[key]
 
                 k_cell = ws.cell(row=r, column=11, value=int(w_tot) if w_tot.is_integer() else w_tot)
                 p_cell = ws.cell(row=r, column=16, value=int(p_tot) if p_tot.is_integer() else p_tot)
-                k_cell.alignment = center_align
-                p_cell.alignment = center_align
-                cells_filled += 2
-                touched = True
-            elif d in report_dates:
-                # This date was covered by the uploaded Wash & Pack report,
-                # but this particular style had no wash/pack rows in it --
-                # that's a genuine 0 for the day, not a blank.
-                k_cell = ws.cell(row=r, column=11, value=0)
-                p_cell = ws.cell(row=r, column=16, value=0)
                 k_cell.alignment = center_align
                 p_cell.alignment = center_align
                 cells_filled += 2
@@ -659,6 +952,17 @@ def main():
         fail(f"Could not save output file: {e}")
 
     all_unmatched = sorted(set().union(*unmatched_styles_by_date.values()))
+    subtotal_warning_count = sum(
+        1 for check in subtotal_checks
+        if not check["wash"]["passed"] or not check["pack"]["passed"]
+    )
+    matching_warning_count = sum(
+        1 for item in ignored
+        if item["reason"] in (
+            "Item matched but style name differs, not written",
+            "Two sheets share this item, not written",
+        )
+    )
 
     print(json.dumps({
         "success": True,
@@ -666,6 +970,17 @@ def main():
         "sheetsUpdated": sheets_updated,
         "cellsFilled": cells_filled,
         "unmatchedStyles": all_unmatched,
+        "captured": captured,
+        "ignored": ignored,
+        "notInDpr": sheets_not_in_dpr,
+        "skippedRows": sum(skipped_rows_by_date.values()),
+        "skippedRowsByDate": [
+            {"date": str(date), "count": skipped_rows_by_date[date]}
+            for date in sorted(report_dates)
+        ],
+        "subtotalChecks": subtotal_checks,
+        "dates": dates_summary,
+        "warnings": subtotal_warning_count + matching_warning_count,
     }))
 
 
