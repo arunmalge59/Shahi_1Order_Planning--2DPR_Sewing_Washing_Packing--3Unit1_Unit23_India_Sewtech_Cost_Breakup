@@ -122,7 +122,7 @@ app.post('/api/process', (req, res) => {
           outputFile: outFileName,
         });
 
-        planFiles.set(planId, { originalPath: outputPath, currentPath: outputPath, originalName: req.file.originalname });
+        planFiles.set(planId, { originalPath: outputPath, currentPath: outputPath, originalName: req.file.originalname, unit: 'unit1' });
 
         return res.json({
           success: true,
@@ -228,9 +228,13 @@ app.post('/api/fill-actuals/:planId', (req, res) => {
 
     const outFileName = `Plan_Vs_Actuals_Style_wise_updated_${Date.now()}.xlsx`;
     const outputPath = path.join(OUTPUT_DIR, outFileName);
-    const scriptPath = path.join(__dirname, 'fill_actuals.py');
+    const scriptName = planRecord.unit === 'unit23' ? 'fill_unit23_sewing.py' : 'fill_actuals.py';
+    const scriptPath = path.join(__dirname, scriptName);
 
-    execFile(PYTHON_BIN, [scriptPath, sourcePath, inputWithExt, outputPath], (err, stdout, stderr) => {
+    const args = [scriptPath, sourcePath, inputWithExt, outputPath];
+    if (planRecord.unit === 'unit1') args.push('--unit1-season-suffix');
+
+    execFile(PYTHON_BIN, args, (err, stdout, stderr) => {
       fs.unlink(inputWithExt, () => {});
 
       if (err) {
@@ -239,7 +243,7 @@ app.post('/api/fill-actuals/:planId', (req, res) => {
           const parsed = JSON.parse(details.split('\n').pop());
           if (parsed.error) details = parsed.error;
         } catch (_) { /* keep raw details */ }
-        console.error('fill_actuals.py failed:', details);
+        console.error(`${scriptName} failed:`, details);
         return res.status(422).json({ error: details || 'Processing failed.' });
       }
 
@@ -249,6 +253,12 @@ app.post('/api/fill-actuals/:planId', (req, res) => {
 
       let summary = {};
       try { summary = JSON.parse(stdout.trim().split('\n').pop()); } catch (_) { /* ignore */ }
+      if (planRecord.unit === 'unit23' && Array.isArray(summary.unwrittenRecords)) {
+        summary.unwrittenRecords = summary.unwrittenRecords.map((record) => ({
+          ...record,
+          file: req.file.originalname,
+        }));
+      }
 
       planFiles.set(planId, { ...planRecord, currentPath: outputPath });
 
@@ -296,10 +306,10 @@ app.post('/api/fill-actuals-direct', (req, res) => {
       if (wpExt) fs.unlink(wpExt, () => {});
     };
 
-    const runScript = (scriptName, inputWb, reportFile, targetOut) => {
+    const runScript = (scriptName, inputWb, reportFile, targetOut, extraArgs = []) => {
       return new Promise((resolve, reject) => {
         const scriptPath = path.join(__dirname, scriptName);
-        execFile(PYTHON_BIN, [scriptPath, inputWb, reportFile, targetOut], (err, stdout, stderr) => {
+        execFile(PYTHON_BIN, [scriptPath, inputWb, reportFile, targetOut, ...extraArgs], (err, stdout, stderr) => {
           if (err) {
             let details = (stderr || err.message || '').trim();
             try {
@@ -317,10 +327,10 @@ app.post('/api/fill-actuals-direct', (req, res) => {
 
     try {
       let currentSource = wbExt;
-      let combinedSummary = { sheetsUpdated: 0, cellsFilled: 0 };
+      let combinedSummary = { sheetsUpdated: 0, cellsFilled: 0, warnings: 0 };
       if (sewingExt) {
         const intermediatePath = path.join(OUTPUT_DIR, `temp_sewing_${Date.now()}.xlsx`);
-        const sSummary = await runScript('fill_actuals.py', currentSource, sewingExt, intermediatePath);
+        const sSummary = await runScript('fill_actuals.py', currentSource, sewingExt, intermediatePath, ['--unit1-season-suffix']);
         if (!Number.isInteger(Number(sSummary.cellsFilled)) || sSummary.cellsFilled < 0) {
           throw new Error('The Unit 23 Sewing processor returned an invalid result.');
         }
@@ -332,13 +342,26 @@ app.post('/api/fill-actuals-direct', (req, res) => {
         }
         combinedSummary.sheetsUpdated = Math.max(combinedSummary.sheetsUpdated, sSummary.sheetsUpdated || 0);
         combinedSummary.cellsFilled += (sSummary.cellsFilled || 0);
+        combinedSummary.warnings += sSummary.warnings || 0;
+        combinedSummary.sewingSummary = sSummary;
         currentSource = intermediatePath;
       }
 
       if (wpExt) {
-        const wpSummary = await runScript('fill_wash_pack.py', currentSource, wpExt, outputPath);
+        const wpSummary = await runScript(
+          'fill_wash_pack.py',
+          currentSource,
+          wpExt,
+          outputPath,
+          ['--unit1-style-matching']
+        );
         combinedSummary.sheetsUpdated = Math.max(combinedSummary.sheetsUpdated, wpSummary.sheetsUpdated || 0);
         combinedSummary.cellsFilled += (wpSummary.cellsFilled || 0);
+        combinedSummary.warnings += wpSummary.warnings || 0;
+        combinedSummary.washPackSummary = wpSummary;
+        combinedSummary.unit1MatchingSummary = wpSummary.unit1MatchingSummary || null;
+        combinedSummary.unmatchedStyleDetails = wpSummary.unmatchedStyleDetails || [];
+        combinedSummary.dateWiseUpdateSummary = wpSummary.dateWiseUpdateSummary || [];
         if (currentSource !== wbExt && fs.existsSync(currentSource)) {
           fs.unlink(currentSource, () => {});
         }
@@ -393,7 +416,10 @@ app.post('/api/fill-wash-pack/:planId', (req, res) => {
     const outputPath = path.join(OUTPUT_DIR, outFileName);
     const scriptPath = path.join(__dirname, 'fill_wash_pack.py');
 
-    execFile(PYTHON_BIN, [scriptPath, sourcePath, inputWithExt, outputPath], (err, stdout, stderr) => {
+    const args = [scriptPath, sourcePath, inputWithExt, outputPath];
+    if (planRecord.unit === 'unit1') args.push('--unit1-style-matching');
+
+    execFile(PYTHON_BIN, args, (err, stdout, stderr) => {
       fs.unlink(inputWithExt, () => {});
 
       if (err) {
@@ -542,7 +568,7 @@ app.post('/api/unit23/process', (req, res) => {
           outputFile: outFileName,
         });
 
-        planFiles.set(planId, { originalPath: outputPath, currentPath: outputPath, originalName: req.file.originalname });
+        planFiles.set(planId, { originalPath: outputPath, currentPath: outputPath, originalName: req.file.originalname, unit: 'unit23' });
 
         return res.json({
           success: true,
@@ -579,7 +605,8 @@ app.post('/api/unit23/fill-actuals-direct', (req, res) => {
           file,
           id: req.body?.[`reportId_${index}`] || '',
           process: req.body?.[`reportProcess_${index}`] || '',
-          reportDate: req.body?.[`reportDate_${index}`] || ''
+          reportDate: req.body?.[`reportDate_${index}`] || '',
+          order: Number(index),
         };
       });
     const metadataReportIds = Object.keys(req.body || {})
@@ -630,14 +657,6 @@ app.post('/api/unit23/fill-actuals-direct', (req, res) => {
       files.forEach((f) => fs.unlink(f.path, () => {}));
       return res.status(400).json({ error: 'Every Washing and Packing report must have a unique upload ID.' });
     }
-    for (const process of ['washing', 'packing']) {
-      const dates = itemDprReports.filter((report) => report.process === process).map((report) => report.reportDate);
-      if (new Set(dates).size !== dates.length) {
-        files.forEach((f) => fs.unlink(f.path, () => {}));
-        return res.status(400).json({ error: `Each ${process === 'washing' ? 'Washing' : 'Packing'} report must have a different report date.` });
-      }
-    }
-
     const wbExt = wbFile.path + path.extname(wbFile.originalname);
     fs.renameSync(wbFile.path, wbExt);
 
@@ -692,7 +711,12 @@ app.post('/api/unit23/fill-actuals-direct', (req, res) => {
 
     try {
       let currentSource = wbExt;
-      let combinedSummary = { sheetsUpdated: 0, cellsFilled: 0 };
+      let combinedSummary = {
+        sheetsUpdated: 0,
+        cellsFilled: 0,
+        unwrittenRecords: [],
+        replacedReports: [],
+      };
       let confirmedMappingPath = null;
 
       if (summaryExt && !req.body?.summaryMapping) {
@@ -731,11 +755,18 @@ app.post('/api/unit23/fill-actuals-direct', (req, res) => {
       if (sewingExt) {
         const intermediatePath = path.join(OUTPUT_DIR, `temp_sewing_${Date.now()}.xlsx`);
         temporaryPaths.push(intermediatePath);
-        const sSummary = await runScript('fill_actuals.py', currentSource, sewingExt, intermediatePath);
+        const sSummary = await runScript('fill_unit23_sewing.py', currentSource, sewingExt, intermediatePath);
         combinedSummary.sheetsUpdated = Math.max(combinedSummary.sheetsUpdated, sSummary.sheetsUpdated || 0);
         combinedSummary.cellsFilled += (sSummary.cellsFilled || 0);
         combinedSummary.sewingFilesProcessed = 1;
         combinedSummary.sewingCellsWritten = sSummary.cellsFilled || 0;
+        combinedSummary.unwrittenRecords.push(
+          ...(sSummary.unwrittenRecords || []).map((record) => ({
+            ...record,
+            process: 'sewing',
+            file: sewingFile.originalname,
+          }))
+        );
         combinedSummary.styleSheetsSet = new Set([
           ...(combinedSummary.styleSheetsSet || []),
           ...(sSummary.styleSheetsUpdated || [])
@@ -837,7 +868,21 @@ app.post('/api/unit23/fill-actuals-direct', (req, res) => {
       if (itemDprReports.length) {
         const orderedDprReports = itemDprReports
           .map((report, index) => ({ ...report, filePath: dprExts[index] }))
-          .sort((a, b) => a.reportDate.localeCompare(b.reportDate));
+          .sort((a, b) => a.reportDate.localeCompare(b.reportDate) || a.order - b.order);
+        const latestReportByProcessDate = new Map();
+        for (const report of orderedDprReports) {
+          const key = `${report.process}:${report.reportDate}`;
+          const earlier = latestReportByProcessDate.get(key);
+          if (earlier) {
+            combinedSummary.replacedReports.push({
+              process: report.process,
+              date: report.reportDate,
+              replacedFile: earlier.file.originalname,
+              replacementFile: report.file.originalname,
+            });
+          }
+          latestReportByProcessDate.set(key, report);
+        }
 
         for (let index = 0; index < orderedDprReports.length; index += 1) {
           const report = orderedDprReports[index];
@@ -853,6 +898,12 @@ app.post('/api/unit23/fill-actuals-direct', (req, res) => {
             targetOut,
             [report.process, report.reportDate]
           );
+          const reportIssues = (dprSummary.unwrittenRecords || []).map((record) => ({
+            ...record,
+            process: report.process,
+            file: report.file.originalname,
+          }));
+          combinedSummary.unwrittenRecords.push(...reportIssues);
           console.log('[Unit23] processor result:', {
             process: report.process,
             date: report.reportDate,
@@ -867,10 +918,18 @@ app.post('/api/unit23/fill-actuals-direct', (req, res) => {
           combinedSummary.packingFilesProcessed += report.process === 'packing' ? 1 : 0;
           combinedSummary.washingCellsWritten += report.process === 'washing' ? (dprSummary.cellsWritten || 0) : 0;
           combinedSummary.packingCellsWritten += report.process === 'packing' ? (dprSummary.cellsWritten || 0) : 0;
-          combinedSummary.unmatchedItems = [...(combinedSummary.unmatchedItems || []), ...(dprSummary.unmatchedItems || [])];
-          combinedSummary.ambiguousItems = [...(combinedSummary.ambiguousItems || []), ...(dprSummary.ambiguousItems || [])];
-          combinedSummary.missingDestinationDates = [...(combinedSummary.missingDestinationDates || [])];
-          combinedSummary.missingDestinationDates.push(...(dprSummary.missingDestinationDates || []));
+          combinedSummary.unmatchedItems = [
+            ...(combinedSummary.unmatchedItems || []),
+            ...reportIssues.filter((record) => record.reason === 'No sheet for this item'),
+          ];
+          combinedSummary.ambiguousItems = [
+            ...(combinedSummary.ambiguousItems || []),
+            ...reportIssues.filter((record) => record.reason === 'Ambiguous item'),
+          ];
+          combinedSummary.missingDestinationDates = [
+            ...(combinedSummary.missingDestinationDates || []),
+            ...reportIssues.filter((record) => record.reason === 'Date row not found'),
+          ];
           combinedSummary.styleSheetsSet = new Set([...(combinedSummary.styleSheetsSet || []), ...(dprSummary.styleSheetsUpdated || [])]);
           combinedSummary.sheetsUpdated = Math.max(combinedSummary.sheetsUpdated, dprSummary.sheetsUpdated || 0);
           combinedSummary.cellsFilled += (dprSummary.cellsWritten || 0);

@@ -1,2 +1,93 @@
 /* Layout and visual styles live in src/styles.css (global) so both the
    app shell and dynamically-created elements share one design language. */
+.actuals-summary-panel {
+  margin: 18px 0;
+  padding: 18px;
+  border: 1px solid #d8dee8;
+  border-radius: 10px;
+  background: #fbfcfe;
+  color: #263445;
+  font-size: 13px;
+}
+
+.actuals-summary-panel h3,
+.actuals-summary-panel h4,
+.actuals-summary-panel h5 {
+  margin: 0 0 8px;
+}
+
+.actuals-summary-panel h3 {
+  font-size: 17px;
+}
+
+.actuals-summary-panel h4 {
+  margin-top: 16px;
+  font-size: 15px;
+}
+
+.actuals-summary-panel h5 {
+  margin-top: 12px;
+  color: #536273;
+  font-size: 13px;
+}
+
+.actuals-summary-how,
+.actuals-summary-counts,
+.actuals-summary-skipped,
+.actuals-summary-meta p {
+  margin: 7px 0;
+}
+
+.actuals-summary-counts {
+  font-weight: 700;
+}
+
+.actuals-summary-list {
+  margin: 6px 0;
+  padding: 8px 12px 8px 30px;
+  border-radius: 6px;
+}
+
+.actuals-summary-list:empty {
+  display: none;
+}
+
+.actuals-summary-list.captured {
+  background: #eaf7ed;
+  color: #216637;
+}
+
+.actuals-summary-list.ignored {
+  background: #fff5df;
+  color: #835800;
+}
+
+.actuals-summary-list.unchanged {
+  background: #eaf3ff;
+  color: #285d91;
+}
+
+.actuals-summary-list.subtotal-checks {
+  background: #f0f3f6;
+  color: #4b5663;
+}
+
+.actuals-summary-list.subtotal-checks .passed {
+  color: #216637;
+}
+
+.actuals-summary-list.subtotal-checks .warning {
+  color: #b42318;
+}
+
+.actuals-summary-skipped {
+  color: #6b7280;
+  font-size: 12px;
+}
+
+.actuals-summary-meta {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid #e1e6ed;
+  color: #526170;
+}

@@ -9,10 +9,31 @@ Usage:
 import sys
 import json
 import datetime
+import re
 from collections import defaultdict
 
 import openpyxl
 from openpyxl.styles import Alignment
+
+
+SEASON_SUFFIX = re.compile(r"-[A-Za-z]{2}'?\d{2}$")
+
+
+def normalize_item_key(value):
+    if value is None:
+        return ""
+    return re.sub(r"[\s\-_]+", "", str(value).replace("\u00a0", " ").strip().upper())
+
+
+def split_sheet_items(value):
+    if value is None or not str(value).strip():
+        return []
+    items = []
+    for part in re.split(r"[&,/]", str(value)):
+        item = normalize_item_key(part)
+        if item and item not in items:
+            items.append(item)
+    return items
 
 
 def fail(message):
@@ -85,11 +106,12 @@ def load_excel_workbook(filepath, data_only=True):
 
 def main():
     if len(sys.argv) < 3:
-        fail("Usage: fill_actuals.py <generated_workbook.xlsx> <performance_report.xlsx> <output.xlsx>")
+        fail("Usage: fill_actuals.py <generated_workbook.xlsx> <performance_report.xlsx> <output.xlsx> [--unit1-season-suffix]")
 
     workbook_path = sys.argv[1]
     report_path = sys.argv[2]
     out_path = sys.argv[3] if len(sys.argv) >= 4 else "output.xlsx"
+    unit1_season_suffix = "--unit1-season-suffix" in sys.argv[4:]
 
     try:
         wb = openpyxl.load_workbook(workbook_path)
@@ -115,36 +137,63 @@ def main():
         return None
 
     date_idx = find_col("DATE")
+    item_idx = find_col("ITEM#", "ITEM NO", "ITEM NO.", "ITEM")
     style_idx = find_col("STYLE NO", "STYLE")
     prod_idx = find_col("PRODUCTION")
 
-    if date_idx is None or style_idx is None or prod_idx is None:
+    if not unit1_season_suffix:
+        item_idx = None
+    if date_idx is None or prod_idx is None or (item_idx is None and style_idx is None):
+        if unit1_season_suffix:
+            fail("Performance report is missing DATE, PRODUCTION, or both ITEM# and STYLE NO columns.")
         fail("Performance report is missing DATE, STYLE NO, or PRODUCTION columns.")
 
     sheet_names = wb.sheetnames
+    sheet_items = {
+        name: split_sheet_items(wb[name].cell(row=4, column=2).value)
+        if unit1_season_suffix else []
+        for name in sheet_names
+    }
+    sheets_by_item = defaultdict(list)
+    for name, items in sheet_items.items():
+        for item in items:
+            sheets_by_item[item].append(name)
 
     combined_bases = set()
     for name in sheet_names:
         if name.endswith("-Jacket"):
             base = name[:-len("-Jacket")]
-            if f"{base}-Pant" in sheet_names:
+            if (
+                f"{base}-Pant" in sheet_names
+                and not sheet_items[name]
+                and not sheet_items[f"{base}-Pant"]
+            ):
                 combined_bases.add(base)
 
     def resolve_targets(raw_style):
-        if raw_style in sheet_names:
+        if raw_style in sheet_names and not sheet_items[raw_style]:
             return [("direct", raw_style)]
         if raw_style in combined_bases:
             return [("combined", raw_style)]
         matches = [
             (len(sn), "direct", sn)
             for sn in sheet_names
-            if raw_style.startswith(sn)
+            if not sheet_items[sn] and raw_style.startswith(sn)
         ]
         matches.extend(
             (len(base), "combined", base)
             for base in combined_bases
             if raw_style.startswith(base)
         )
+        if unit1_season_suffix:
+            for sheet_name in sheet_names:
+                normalized = SEASON_SUFFIX.sub("", sheet_name)
+                if not sheet_items[sheet_name] and normalized != sheet_name and raw_style.startswith(normalized):
+                    matches.append((len(normalized), "direct", sheet_name))
+            for base in combined_bases:
+                normalized = SEASON_SUFFIX.sub("", base)
+                if normalized != base and raw_style.startswith(normalized):
+                    matches.append((len(normalized), "combined", base))
         if matches:
             _, kind, key = max(matches, key=lambda match: (match[0], match[1] == "direct"))
             return [(kind, key)]
@@ -153,6 +202,14 @@ def main():
     sheet_daily = defaultdict(lambda: defaultdict(int))
     combined_daily = defaultdict(lambda: defaultdict(int))
     unmatched_styles = set()
+    captured_by_key = defaultdict(int)
+    ignored_by_key = defaultdict(int)
+    ignored_reason_by_key = {}
+    seen_items_by_date = defaultdict(set)
+    duplicate_sheets_by_date = defaultdict(set)
+    style_backup_sheets = set()
+    skipped_rows = 0
+    skipped_rows_by_date = defaultdict(int)
 
     # Every date that actually appears in the uploaded performance report,
     # regardless of which style it belongs to. This is what tells us the
@@ -162,24 +219,63 @@ def main():
     uploaded_dates = set()
 
     for row in perf_rows[1:]:
-        raw_style = row[style_idx]
-        if not raw_style:
-            continue
-        raw_style = str(raw_style).strip()
         d = parse_report_date(row[date_idx])
+        if d is not None:
+            uploaded_dates.add(d)
+        if unit1_season_suffix and any(
+            str(value).strip().upper() == "SUMMARY" for value in row if value is not None
+        ):
+            skipped_rows += 1
+            if d is not None:
+                skipped_rows_by_date[d] += 1
+            continue
         if d is None:
             continue
-        uploaded_dates.add(d)
         prod = row[prod_idx] or 0
+        raw_style = row[style_idx] if style_idx is not None and style_idx < len(row) else None
+        raw_style = str(raw_style).strip() if raw_style else ""
+        item = normalize_item_key(row[item_idx] if item_idx is not None and item_idx < len(row) else None)
 
-        targets = resolve_targets(raw_style)
+        if item and item_idx is not None:
+            seen_items_by_date[d].add(item)
+            matching_sheets = sheets_by_item.get(item, [])
+            if len(matching_sheets) > 1:
+                duplicate_sheets_by_date[d].update(matching_sheets)
+                ignored_key = (d, item, "Two sheets share this item, not written")
+                ignored_by_key[ignored_key] += prod
+                ignored_reason_by_key[ignored_key] = raw_style
+                unmatched_styles.add(raw_style or item)
+                continue
+            if matching_sheets:
+                sheet_daily[matching_sheets[0]][d] += prod
+                captured_by_key[(d, item, matching_sheets[0], "by item number")] += prod
+                continue
+            ignored_key = (d, item, "No sheet in your workbook for this item")
+            ignored_by_key[ignored_key] += prod
+            ignored_reason_by_key[ignored_key] = raw_style
+            unmatched_styles.add(raw_style or item)
+            continue
+
+        targets = resolve_targets(raw_style) if raw_style else []
         if not targets:
-            unmatched_styles.add(raw_style)
+            label = raw_style or item
+            if label:
+                unmatched_styles.add(label)
+                ignored_key = (d, item or label, "No sheet in your workbook for this item")
+                ignored_by_key[ignored_key] += prod
+                ignored_reason_by_key[ignored_key] = raw_style
+            else:
+                skipped_rows += 1
             continue
 
         for kind, key in targets:
+            if unit1_season_suffix:
+                style_backup_sheets.update(
+                    [key] if kind == "direct" else [f"{key}-Jacket", f"{key}-Pant"]
+                )
             if kind == "direct":
                 sheet_daily[key][d] += prod
+                captured_by_key[(d, raw_style, key, "by style name, backup")] += prod
             else:
                 combined_daily[key][d] += prod
 
@@ -191,11 +287,14 @@ def main():
             pant_qty = total - jacket_qty
             sheet_daily[jacket_sheet][d] += jacket_qty
             sheet_daily[pant_sheet][d] += pant_qty
+            captured_by_key[(d, base, jacket_sheet, "by style name, backup")] += jacket_qty
+            captured_by_key[(d, base, pant_sheet, "by style name, backup")] += pant_qty
 
     sheets_updated = 0
     cells_filled = 0
     updated_sheets = []
     center_align = Alignment(horizontal='center', vertical='center')
+    not_in_report = defaultdict(list)
 
     valid_uploaded_dates = [ud for ud in uploaded_dates if isinstance(ud, datetime.date)]
     max_uploaded_date = max(valid_uploaded_dates) if valid_uploaded_dates else None
@@ -224,9 +323,19 @@ def main():
                 # matched production qty if we found one for this style;
                 # otherwise this style genuinely had zero production that
                 # day, so record a real 0 instead of leaving it blank.
-                f_cell.value = daily[d] if (daily and d in daily) else 0
-                cells_filled += 1
-                touched = True
+                if not (
+                    sheet_name in duplicate_sheets_by_date[d]
+                    and not (daily and d in daily)
+                ):
+                    f_cell.value = daily[d] if (daily and d in daily) else 0
+                    cells_filled += 1
+                    touched = True
+                if not sheet_items[sheet_name] and sheet_name not in style_backup_sheets:
+                    pass
+                elif sheet_items[sheet_name] and not any(
+                    item in seen_items_by_date[d] for item in sheet_items[sheet_name]
+                ):
+                    not_in_report[(d, sheet_name)] = list(sheet_items[sheet_name])
             elif max_uploaded_date and isinstance(d, datetime.date) and d > max_uploaded_date:
                 # Date is past the maximum uploaded date -> clear actuals
                 f_cell.value = None
@@ -261,6 +370,47 @@ def main():
     except Exception as e:
         fail(f"Could not save output file: {e}")
 
+    captured_groups = {}
+    for key, quantity in captured_by_key.items():
+        group_key = (key[0], key[2], key[3])
+        group = captured_groups.setdefault(group_key, {
+            "date": str(key[0]), "sheet": key[2], "items": {},
+            "quantity": 0, "matchedBy": key[3],
+        })
+        group["items"][key[1]] = group["items"].get(key[1], 0) + quantity
+        group["quantity"] += quantity
+    captured_summary = []
+    for group in captured_groups.values():
+        item_numbers = sorted(group["items"])
+        group["item"] = ", ".join(item_numbers)
+        group["items"] = [
+            {"item": item, "quantity": group["items"][item]}
+            for item in item_numbers
+        ]
+        captured_summary.append(group)
+    captured_summary.sort(key=lambda item: (item["date"], item["sheet"]))
+    ignored_summary = [
+        {
+            "date": str(key[0]), "item": key[1], "style": ignored_reason_by_key[key],
+            "quantity": value, "reason": key[2],
+        }
+        for key, value in sorted(ignored_by_key.items(), key=lambda entry: tuple(map(str, entry[0])))
+    ]
+    not_in_report_summary = [
+        {"date": str(key[0]), "sheet": key[1], "items": value, "quantity": 0}
+        for key, value in sorted(not_in_report.items(), key=lambda entry: tuple(map(str, entry[0])))
+    ]
+    dates_summary = []
+    for report_date in sorted(uploaded_dates):
+        date_key = str(report_date)
+        dates_summary.append({
+            "date": date_key,
+            "captured": [item for item in captured_summary if item["date"] == date_key],
+            "ignored": [item for item in ignored_summary if item["date"] == date_key],
+            "notInReport": [item for item in not_in_report_summary if item["date"] == date_key],
+            "skippedRows": skipped_rows_by_date[report_date],
+        })
+
     print(json.dumps({
         "success": True,
         "process": "sewing",
@@ -269,6 +419,18 @@ def main():
         "cellsFilled": cells_filled,
         "combinedSplitStyles": sorted(combined_daily.keys()),
         "unmatchedStyles": sorted(unmatched_styles),
+        "captured": captured_summary,
+        "ignored": ignored_summary,
+        "notInReport": not_in_report_summary,
+        "skippedRows": skipped_rows,
+        "styleNameBackupSheets": sorted(style_backup_sheets),
+        "sheetsWithoutUsableItem": sorted(
+            name for name, items in sheet_items.items() if not items
+        ) if unit1_season_suffix else [],
+        "warnings": sum(
+            1 for key in ignored_by_key if key[2] == "Two sheets share this item, not written"
+        ),
+        "dates": dates_summary,
     }))
 
 

@@ -168,6 +168,100 @@
           <a class="btn btn-download" [href]="directActualsDownloadUrl" download>
             Download Updated Plan vs Actuals &rarr;
           </a>
+          <div class="actuals-summary-panel" aria-live="polite">
+            <h3>Daily Actuals Summary</h3>
+            <p class="actuals-summary-how">
+              How this works: matched by Item No (case, spaces and dashes ignored); wash from W/RECEIVED, pack from PACKING; totals are checked against the DPR subtotal.
+            </p>
+            <p class="actuals-summary-counts">
+              {{ directActualsCapturedCount }} items captured,
+              {{ directActualsIgnoredCount }} ignored,
+              {{ directActualsWarningCount }} warnings
+            </p>
+
+            <section class="actuals-summary-date" *ngIf="directActualsSummary.sewingSummary?.dates?.length">
+              <h4>Sewing</h4>
+              <div *ngFor="let date of directActualsSummary.sewingSummary?.dates">
+                <h5>{{ date.date }}</h5>
+                <ul class="actuals-summary-list captured">
+                  <li *ngFor="let item of date.captured">
+                    {{ item.item }} → {{ item.sheet }}: {{ item.quantity }}
+                    ({{ item.matchedBy }})
+                  </li>
+                </ul>
+                <ul class="actuals-summary-list ignored">
+                  <li *ngFor="let item of date.ignored">
+                    {{ item.item }} <span *ngIf="item.style">({{ item.style }})</span>:
+                    {{ item.quantity }} — {{ item.reason }}
+                  </li>
+                </ul>
+                <ul class="actuals-summary-list unchanged">
+                  <li *ngFor="let item of date.notInReport">
+                    {{ item.sheet }} ({{ item.items.join(', ') }}) — no report row; 0 written
+                  </li>
+                </ul>
+                <p class="actuals-summary-skipped">{{ date.skippedRows || 0 }} summary rows skipped</p>
+              </div>
+            </section>
+
+            <section class="actuals-summary-date" *ngIf="directActualsSummary.washPackSummary?.dates?.length">
+              <h4>Wash &amp; Pack</h4>
+              <div *ngFor="let date of directActualsSummary.washPackSummary?.dates">
+                <h5>{{ date.date }}</h5>
+                <ul class="actuals-summary-list captured">
+                  <li *ngFor="let item of date.captured">
+                    {{ item.item }} → {{ item.sheet }}:
+                    wash {{ item.washQty }}, pack {{ item.packQty }}
+                    ({{ item.matchedBy }})
+                  </li>
+                </ul>
+                <ul class="actuals-summary-list ignored">
+                  <li *ngFor="let item of date.ignored">
+                    {{ item.item || 'Item not identified' }} ({{ item.dprStyle }}):
+                    wash {{ item.washQty ?? 0 }}, pack {{ item.packQty ?? 0 }} — {{ item.reason }}
+                  </li>
+                </ul>
+                <ul class="actuals-summary-list unchanged">
+                  <li *ngFor="let item of date.notInDpr">
+                    {{ item.sheet }} <span *ngIf="item.item">({{ item.item }})</span> — not in report; left unchanged
+                  </li>
+                </ul>
+                <p class="actuals-summary-skipped">{{ date.skippedRows || 0 }} report rows skipped</p>
+                <ul class="actuals-summary-list subtotal-checks">
+                  <li *ngFor="let check of date.subtotalChecks"
+                      [class.passed]="check.wash.passed && check.pack.passed"
+                      [class.warning]="!check.wash.passed || !check.pack.passed">
+                    <span *ngIf="check.wash.passed && check.pack.passed">✓</span>
+                    <span *ngIf="!check.wash.passed || !check.pack.passed">Warning</span>
+                    {{ check.item || check.dprStyle }}:
+                    wash {{ check.wash.ourSum }} / subtotal {{ check.wash.dprSubtotal }}
+                    (difference {{ check.wash.difference }}),
+                    pack {{ check.pack.ourSum }} / subtotal {{ check.pack.dprSubtotal }}
+                    (difference {{ check.pack.difference }})
+                  </li>
+                </ul>
+              </div>
+            </section>
+
+            <div class="actuals-summary-meta">
+              <p *ngIf="directActualsSummary.sewingSummary?.styleNameBackupSheets?.length">
+                Style-name backup (empty B4), Sewing:
+                {{ directActualsSummary.sewingSummary?.styleNameBackupSheets?.join(', ') }}
+              </p>
+              <p *ngIf="directActualsSummary.washPackSummary?.styleNameBackupSheets?.length">
+                Style-name backup (empty B4), Wash &amp; Pack:
+                {{ directActualsSummary.washPackSummary?.styleNameBackupSheets?.join(', ') }}
+              </p>
+              <p *ngIf="directActualsSummary.sewingSummary?.sheetsWithoutUsableItem?.length">
+                Sheets with no usable item, Sewing:
+                {{ directActualsSummary.sewingSummary?.sheetsWithoutUsableItem?.join(', ') }}
+              </p>
+              <p *ngIf="directActualsSummary.washPackSummary?.sheetsWithoutUsableItem?.length">
+                Sheets with no usable item, Wash &amp; Pack:
+                {{ directActualsSummary.washPackSummary?.sheetsWithoutUsableItem?.join(', ') }}
+              </p>
+            </div>
+          </div>
           <button class="btn btn-xs btn-link" (click)="resetDirectActuals()">Upload Next Daily File</button>
         </div>
       </section>
@@ -624,27 +718,30 @@
             <span class="c-val">{{ unit23DirectActualsSummary.summaryCompletionCellsWritten ?? 0 }}</span> <span class="c-lbl">Completion Cells</span>
           </div>
         </div>
-        <p class="info-note" *ngIf="unit23DirectActualsSummary.unmatchedItems?.length">
-          {{ unit23DirectActualsSummary.unmatchedItems.length }} unmatched Item record(s) skipped.
-        </p>
-        <p class="info-note" *ngIf="unit23DirectActualsSummary.unmatchedStyles?.length">
-          Sewing styles unmatched: {{ unit23DirectActualsSummary.unmatchedStyles.join(', ') }}
-        </p>
-        <p class="info-note" *ngFor="let warning of unit23DirectActualsSummary.unmatchedItems?.slice(0, 5)">
-          Unmatched Item {{ warning.item }} (qty {{ warning.quantity }}) in {{ warning.file }} — {{ warning.process }} — {{ warning.date }}<span *ngIf="warning.buyer"> — Buyer {{ warning.buyer }}</span>.
-        </p>
-        <p class="info-note" *ngIf="unit23DirectActualsSummary.ambiguousItems?.length">
-          {{ unit23DirectActualsSummary.ambiguousItems.length }} ambiguous Item record(s) skipped.
-        </p>
-        <p class="info-note" *ngFor="let warning of unit23DirectActualsSummary.ambiguousItems?.slice(0, 5)">
-          Ambiguous Item {{ warning.item }} in {{ warning.file }} — {{ warning.process }} — {{ warning.date }}<span *ngIf="warning.sheets"> — sheets: {{ warning.sheets.join(', ') }}</span><span *ngIf="warning.rows"> — destination rows: {{ warning.rows.join(', ') }}</span>.
-        </p>
-        <p class="info-note" *ngIf="unit23DirectActualsSummary.missingDestinationDates?.length">
-          {{ unit23DirectActualsSummary.missingDestinationDates.length }} destination date(s) missing and skipped.
-        </p>
-        <p class="info-note" *ngFor="let warning of unit23DirectActualsSummary.missingDestinationDates?.slice(0, 5)">
-          Missing date {{ warning.date }} for Item {{ warning.item }} on {{ warning.style }} — {{ warning.file }} — {{ warning.process }}.
-        </p>
+        <section class="actuals-summary-date" *ngIf="unit23DirectActualsSummary.replacedReports?.length">
+          <h4>Reports replaced</h4>
+          <ul class="actuals-summary-list ignored">
+            <li *ngFor="let replacement of unit23DirectActualsSummary.replacedReports">
+              {{ replacement.process }} {{ replacement.date }}:
+              {{ replacement.replacedFile }} was replaced by {{ replacement.replacementFile }}.
+            </li>
+          </ul>
+        </section>
+        <section class="actuals-summary-date" *ngFor="let group of unit23ActualsIssueGroups">
+          <h4>{{ group.reason }} ({{ group.records.length }})</h4>
+          <ul class="actuals-summary-list ignored">
+            <li *ngFor="let record of group.records">
+              {{ record.process || 'Report' }} <span *ngIf="record.date">{{ record.date }}</span>:
+              {{ record.item || 'Item not identified' }}
+              <span *ngIf="record.quantity !== undefined">(qty {{ record.quantity }})</span>
+              <span *ngIf="record.file"> — {{ record.file }}</span>
+              <span *ngIf="record.row"> — row {{ record.row }}</span>
+              <span *ngIf="record.buyer"> — Buyer {{ record.buyer }}</span>
+              <span *ngIf="record.sheets?.length"> — sheets: {{ record.sheets.join(', ') }}</span>
+              <span *ngIf="record.detail"> — {{ record.detail }}</span>
+            </li>
+          </ul>
+        </section>
           <p class="info-note">&check; Order Summary and past daily actuals preserved.</p>
 
           <a class="btn btn-download" [href]="unit23DirectActualsDownloadUrl" download>

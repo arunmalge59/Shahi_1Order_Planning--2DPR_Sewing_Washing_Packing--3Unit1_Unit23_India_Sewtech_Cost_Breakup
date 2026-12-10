@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 import datetime
 import json
+import math
 import os
 import re
 import sys
 from collections import defaultdict
 
 import openpyxl
-from openpyxl.styles import Alignment
+
+from unit23_item_matching import (
+    index_destination,
+    issue,
+    normalize_header,
+    normalize_item,
+    parse_date,
+    source_item_issues,
+    write_process_date,
+)
 
 
 def fail(message):
@@ -15,46 +25,21 @@ def fail(message):
     sys.exit(1)
 
 
-def normalize(value):
-    if value is None:
-        return ""
-    return re.sub(r"\s+", " ", str(value).replace("\xa0", " ").strip()).upper()
-
-
-def normalize_header(value):
-    normalized = normalize(value)
-    return normalized.rstrip(".")
-
-
 def parse_number(value):
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     if isinstance(value, str):
         text = value.strip().replace(",", "").replace("$", "").replace("\xa0", "")
         if not text:
             return None
         try:
-            return float(text)
+            number = float(text)
+            return number if math.isfinite(number) else None
         except ValueError:
             return None
-    return None
-
-
-def parse_destination_date(value):
-    if isinstance(value, datetime.datetime):
-        return value.date()
-    if isinstance(value, datetime.date):
-        return value
-    if isinstance(value, str):
-        text = value.strip()
-        for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%m/%d/%Y",
-                    "%d-%b-%Y", "%d-%b-%y", "%Y/%m/%d"):
-            try:
-                return datetime.datetime.strptime(text, fmt).date()
-            except ValueError:
-                pass
     return None
 
 
@@ -127,130 +112,97 @@ def main():
     if not source_rows:
         fail("Report '{}' has an empty worksheet.".format(os.path.basename(report_path)))
 
-    normalized_headers = [normalize(value) for value in source_rows[0]]
-    required = ("ITEM", "REPORTED QTY")
-    missing = [header for header in required if header not in normalized_headers]
-    if missing:
+    normalized_headers = [normalize_header(value) for value in source_rows[0]]
+    item_aliases = ("ITEM", "ITEM#", "ITEM NO")
+    item_index = next(
+        (normalized_headers.index(alias) for alias in item_aliases if alias in normalized_headers),
+        None,
+    )
+    quantity_index = normalized_headers.index("REPORTED QTY") if "REPORTED QTY" in normalized_headers else None
+    if item_index is None or quantity_index is None:
+        missing = []
+        if item_index is None:
+            missing.append("ITEM")
+        if quantity_index is None:
+            missing.append("REPORTED QTY")
         fail("Report '{}' is missing required header(s): {}.".format(
             os.path.basename(report_path), ", ".join(missing)))
 
-    item_index = normalized_headers.index("ITEM")
-    quantity_index = normalized_headers.index("REPORTED QTY")
     buyer_index = normalized_headers.index("BUYER") if "BUYER" in normalized_headers else None
 
     totals_pattern = re.compile(r"^(TOTAL|SUBTOTAL|GRAND TOTAL|SUM)(?:\s|$)", re.I)
     aggregates = defaultdict(float)
-    buyers = {}
+    source_records = defaultdict(list)
+    unwritten_records = []
+    report_name = os.path.basename(report_path)
     for row_number, row in enumerate(source_rows[1:], start=2):
         if all(value is None or (isinstance(value, str) and not value.strip()) for value in row):
+            unwritten_records.append(issue(
+                "Skipped total/blank row", date=date_text,
+                file=report_name, row=row_number,
+            ))
             continue
         item_value = row[item_index] if item_index < len(row) else None
-        item_text = str(item_value).strip() if item_value is not None else ""
+        item_text = normalize_item(item_value)
         row_text = " ".join("" if value is None else str(value) for value in row)
         if totals_pattern.search(row_text.strip()):
+            unwritten_records.append(issue(
+                "Skipped total/blank row", item=item_text, date=date_text,
+                file=report_name, row=row_number,
+            ))
             continue
 
         quantity_value = row[quantity_index] if quantity_index < len(row) else None
-        if item_text:
-            normalized_item = normalize(item_text)
-            quantity = parse_number(quantity_value)
-            if quantity is None:
-                fail("Report '{}' row {} has a blank or invalid Reported Qty.".format(
-                    os.path.basename(report_path), row_number))
-            aggregates[normalized_item] += quantity
-            if buyer_index is not None and buyer_index < len(row) and row[buyer_index] is not None:
-                buyers.setdefault(normalized_item, str(row[buyer_index]).strip())
-        elif quantity_value is not None and str(quantity_value).strip():
-            fail("Report '{}' row {} has Reported Qty but no Item.".format(
-                os.path.basename(report_path), row_number))
+        quantity = parse_number(quantity_value)
+        if not item_text:
+            unwritten_records.append(issue(
+                "Skipped total/blank row", date=date_text,
+                file=report_name, row=row_number,
+                detail="Report row has no Item value.",
+            ))
+            continue
+        if quantity is None:
+            buyer = (
+                str(row[buyer_index]).strip()
+                if buyer_index is not None and buyer_index < len(row) and row[buyer_index] is not None
+                else ""
+            )
+            unwritten_records.append(issue(
+                "Invalid quantity", item=item_text, date=date_text,
+                file=report_name, row=row_number, buyer=buyer,
+            ))
+            continue
 
-    item_sheets = defaultdict(set)
-    valid_sheets = []
-    for sheet in workbook.worksheets:
-        if sheet.cell(row=3, column=1).value is None or sheet.cell(row=3, column=3).value is None:
-            continue
-        if normalize_header(sheet.cell(row=3, column=1).value) != "STYLE" or normalize_header(sheet.cell(row=3, column=2).value) != "ITEM NO":
-            continue
-        if normalize(sheet.cell(row=3, column=3).value) != "DATE":
-            continue
-        valid_sheets.append(sheet)
-        for row_number in range(4, sheet.max_row + 1):
-            item_value = sheet.cell(row=row_number, column=2).value
-            if item_value is not None and str(item_value).strip():
-                item_sheets[normalize(item_value)].add(sheet.title)
+        buyer = (
+            str(row[buyer_index]).strip()
+            if buyer_index is not None and buyer_index < len(row) and row[buyer_index] is not None
+            else ""
+        )
+        aggregates[item_text] += quantity
+        source_records[item_text].append({
+            "row": row_number,
+            "quantity": quantity,
+            "buyer": buyer,
+        })
 
-    unmatched = []
-    ambiguous_items = []
-    missing_dates = []
-    duplicate_destinations = []
-    written = 0
-    sheets_written = set()
+    sheets_by_item, rows_by_date = index_destination(workbook)
     target_column = 11 if process == "washing" else 16
-
-    for normalized_item, quantity in aggregates.items():
-        candidate_sheets = item_sheets.get(normalized_item, set())
-        source_name = os.path.basename(report_path)
-        if not candidate_sheets:
-            unmatched.append({
-                "item": normalized_item,
-                "quantity": quantity,
-                "buyer": buyers.get(normalized_item, ""),
-                "file": source_name,
-                "process": process,
-                "date": date_text
-            })
-            continue
-        if len(candidate_sheets) > 1:
-            ambiguous_items.append({
-                "item": normalized_item,
-                "quantity": quantity,
-                "buyer": buyers.get(normalized_item, ""),
-                "sheets": sorted(candidate_sheets),
-                "file": source_name,
-                "process": process,
-                "date": date_text
-            })
-            continue
-
-        sheet_name = next(iter(candidate_sheets))
-        sheet = workbook[sheet_name]
-        matching_date_rows = []
-        for row_number in range(4, sheet.max_row + 1):
-            parsed = parse_destination_date(sheet.cell(row=row_number, column=3).value)
-            if parsed == target_date:
-                matching_date_rows.append(row_number)
-        if not matching_date_rows:
-            missing_dates.append({
-                "item": normalized_item,
-                "style": sheet_name,
-                "file": source_name,
-                "process": process,
-                "date": date_text
-            })
-            continue
-
-        valid_destination_rows = [
-            row_number for row_number in matching_date_rows
-            if normalize(sheet.cell(row=row_number, column=2).value) == normalized_item
-        ]
-        if len(valid_destination_rows) != 1:
-            if len(valid_destination_rows) > 1:
-                duplicate_destinations.append({
-                    "item": normalized_item,
-                    "style": sheet_name,
-                    "rows": valid_destination_rows,
-                    "file": source_name,
-                    "process": process,
-                    "date": date_text
-                })
-            continue
-
-        target_row = valid_destination_rows[0]
-        cell = sheet.cell(row=target_row, column=target_column)
-        cell.value = int(quantity) if quantity.is_integer() else quantity
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-        written += 1
-        sheets_written.add(sheet_name)
+    cells_written, sheets_written = write_process_date(
+        workbook,
+        process_date=target_date,
+        target_column=target_column,
+        quantities_by_item=aggregates,
+        sheets_by_item=sheets_by_item,
+        rows_by_date=rows_by_date,
+    )
+    unwritten_records.extend(source_item_issues(
+        source_records,
+        sheets_by_item,
+        rows_by_date,
+        target_date,
+        date_text,
+        report_name,
+    ))
 
     try:
         workbook.save(output_path)
@@ -261,13 +213,22 @@ def main():
         "success": True,
         "process": process,
         "targetDate": date_text,
-        "cellsWritten": written,
+        "cellsWritten": cells_written,
         "sheetsUpdated": len(sheets_written),
         "styleSheetsUpdated": sorted(sheets_written),
-        "unmatchedItems": unmatched,
-        "ambiguousItems": ambiguous_items + duplicate_destinations,
-        "missingDestinationDates": missing_dates,
-        "duplicateDestinationRows": duplicate_destinations
+        "unwrittenRecords": unwritten_records,
+        "unmatchedItems": [
+            record for record in unwritten_records
+            if record["reason"] == "No sheet for this item"
+        ],
+        "ambiguousItems": [
+            record for record in unwritten_records
+            if record["reason"] == "Ambiguous item"
+        ],
+        "missingDestinationDates": [
+            record for record in unwritten_records
+            if record["reason"] == "Date row not found"
+        ],
     }))
 
 

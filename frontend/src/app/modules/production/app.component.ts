@@ -11,6 +11,7 @@ import {
   DprReportUpload,
   OrderSummarySummary,
   JobRecord,
+  Unit23UnwrittenRecord,
 } from './services/lineplan.service';
 
 type ViewState = 'upload' | 'loading' | 'result';
@@ -500,16 +501,6 @@ export class AppComponent implements OnInit, OnDestroy {
       this.unit23DirectActualsError = 'Select a report date for every selected Washing and Packing report.';
       return;
     }
-    const washingDates = selectedWashingReports.map((report) => report.reportDate);
-    const packingDates = selectedPackingReports.map((report) => report.reportDate);
-    if (new Set(washingDates).size !== washingDates.length) {
-      this.unit23DirectActualsError = 'Each Washing report must have a different report date.';
-      return;
-    }
-    if (new Set(packingDates).size !== packingDates.length) {
-      this.unit23DirectActualsError = 'Each Packing report must have a different report date.';
-      return;
-    }
     const washingReports: DprReportUpload[] = selectedWashingReports.map((report) => ({
       id: report.id, file: report.file, reportDate: report.reportDate, process: 'washing'
     }));
@@ -550,6 +541,16 @@ export class AppComponent implements OnInit, OnDestroy {
           this.unit23DirectActualsState = 'idle';
         },
       });
+  }
+
+  get unit23ActualsIssueGroups(): Array<{ reason: string; records: Unit23UnwrittenRecord[] }> {
+    const groups = new Map<string, Unit23UnwrittenRecord[]>();
+    for (const record of this.unit23DirectActualsSummary.unwrittenRecords || []) {
+      const records = groups.get(record.reason) || [];
+      records.push(record);
+      groups.set(record.reason, records);
+    }
+    return Array.from(groups, ([reason, records]) => ({ reason, records }));
   }
 
   confirmUnit23SummaryMapping(): void {
@@ -745,6 +746,30 @@ export class AppComponent implements OnInit, OnDestroy {
           this.directActualsState = 'idle';
         },
       });
+  }
+
+  get directActualsCapturedCount(): number {
+      const sewing = (this.directActualsSummary.sewingSummary?.dates || [])
+        .reduce((total, date) => total + (date.captured || []).reduce(
+          (count, entry) => count + (entry.items?.length || 1), 0
+        ), 0);
+      const washPack = (this.directActualsSummary.washPackSummary?.dates || [])
+        .reduce((total, date) => total + (date.captured || []).reduce(
+          (count, entry) => count + (entry.items?.length || 1), 0
+        ), 0);
+      return sewing + washPack;
+  }
+
+  get directActualsIgnoredCount(): number {
+      const sewing = (this.directActualsSummary.sewingSummary?.dates || [])
+        .reduce((total, date) => total + (date.ignored?.length || 0), 0);
+      const washPack = (this.directActualsSummary.washPackSummary?.dates || [])
+        .reduce((total, date) => total + (date.ignored?.length || 0), 0);
+      return sewing + washPack;
+  }
+
+  get directActualsWarningCount(): number {
+      return this.directActualsSummary.warnings || 0;
   }
 
   resetDirectActuals(): void {
